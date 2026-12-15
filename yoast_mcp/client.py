@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -12,7 +13,12 @@ from typing import Any
 import httpx
 
 from yoast_mcp.config import Settings
+from yoast_mcp.limits import WORDPRESS_PAGE_SIZE_MAX
 from yoast_mcp.urls import validate_url_arguments
+
+# httpx logs every request URL at INFO. Lookups carry page URLs in the query
+# string, so keep them out of the server's stderr log.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 JsonValue = dict[str, Any] | list[Any] | str | int | float | bool | None
 Sleeper = Callable[[float], Awaitable[None]]
@@ -188,7 +194,7 @@ class YoastClient:
         base_params = dict(params or {})
 
         while len(collected) < limit:
-            per_page = min(100, limit - len(collected))
+            per_page = min(WORDPRESS_PAGE_SIZE_MAX, limit - len(collected))
             request_params = {**base_params, "page": current_page, "per_page": per_page}
             response = await self.request("GET", path, params=request_params)
             try:

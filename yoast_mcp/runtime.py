@@ -46,38 +46,97 @@ class LazyClient:
             self._client = None
 
 
+# WordPress answers an unregistered REST route with HTTP 404 and this code, for
+# example when the Yoast Schema Aggregator or the Abilities API is switched off.
+_MISSING_ROUTE_CODE = "rest_no_route"
+_UNSUPPORTED_STATUSES = frozenset({405, 501})
+
+ERROR_CODES = (
+    "AUTH_FAILED",
+    "PERMISSION_DENIED",
+    "NOT_FOUND",
+    "VALIDATION_ERROR",
+    "RATE_LIMITED",
+    "UPSTREAM_ERROR",
+    "TIMEOUT",
+    "UNSUPPORTED",
+)
+
+_TIMEOUT = (
+    "TIMEOUT: Request timed out. Check that the site responds, then retry once; "
+    "YOAST_HTTP_TIMEOUT_SECONDS sets the wait."
+)
+_CONNECTION = (
+    "UPSTREAM_ERROR: Connection failed; the operation outcome may be unknown. "
+    "Check connectivity and whether any write completed before retrying."
+)
+
+
+def _api_error_message(exc: YoastAPIError) -> str:
+    status = exc.status_code
+    if isinstance(exc.__cause__, httpx.TimeoutException):
+        return _TIMEOUT
+    if isinstance(exc.__cause__, httpx.RequestError):
+        return _CONNECTION
+    if status == 401:
+        return "AUTH_FAILED: Authentication failed. Check credentials with yoast-mcp-setup."
+    if status == 403:
+        return (
+            "PERMISSION_DENIED: Access denied. "
+            "Check account permissions and API scopes for this operation."
+        )
+    if status in _UNSUPPORTED_STATUSES or (status == 404 and exc.code == _MISSING_ROUTE_CODE):
+        return (
+            "UNSUPPORTED: This site does not offer the endpoint behind this tool. "
+            "Check that the Yoast feature is enabled and WordPress is recent enough."
+        )
+    if status == 404:
+        return "NOT_FOUND: Resource not found. Check the record ID and account access."
+    if status == 429:
+        return (
+            "RATE_LIMITED: Rate limit reached. Wait before retrying; check any write result first."
+        )
+    if isinstance(status, int) and 500 <= status <= 599:
+        return (
+            "UPSTREAM_ERROR: Service unavailable. "
+            "Check whether any write completed before retrying."
+        )
+    if isinstance(status, int) and 400 <= status <= 499:
+        return "VALIDATION_ERROR: Request rejected. Check inputs and API configuration."
+    return (
+        "UPSTREAM_ERROR: Response invalid or unexpected. "
+        "Check the WordPress and Yoast configuration of the site."
+    )
+
+
+def _coded(message: str) -> str:
+    """Give a deliberate validation message the same leading code as mapped failures."""
+    if message.split(": ", 1)[0] in ERROR_CODES:
+        return message
+    return f"VALIDATION_ERROR: {message}"
+
+
 def safe_error(exc: Exception) -> ToolError:
     """Map error types/status codes; never interpolate exception or vendor text."""
     if isinstance(exc, ConfigurationError):
-        return ToolError(CONFIGURATION_HELP)
+        # Missing or invalid settings stop the server from authenticating at all.
+        return ToolError(f"AUTH_FAILED: {CONFIGURATION_HELP}")
     if isinstance(exc, YoastAPIError):
-        status = exc.status_code
-        if status == 401:
-            message = "Authentication failed. Check credentials with yoast-mcp-setup."
-        elif status == 403:
-            message = "Access denied. Check account permissions and API scopes for this operation."
-        elif status == 404:
-            message = "Resource not found. Check the record ID and account access."
-        elif status == 429:
-            message = "Rate limit reached. Wait before retrying; check any write result first."
-        elif isinstance(status, int) and 500 <= status <= 599:
-            message = "Service unavailable. Check whether any write completed before retrying."
-        else:
-            message = "Request rejected or response invalid. Check inputs and API configuration."
-        return ToolError(message)
+        return ToolError(_api_error_message(exc))
+    if isinstance(exc, httpx.TimeoutException):
+        return ToolError(_TIMEOUT)
     if isinstance(exc, httpx.RequestError):
-        return ToolError(
-            "Connection failed; the operation outcome may be unknown. "
-            "Check connectivity and whether any write completed before retrying."
-        )
+        return ToolError(_CONNECTION)
     if type(exc) is ToolError:
-        return exc
+        return ToolError(_coded(str(exc)))
     if isinstance(exc, ValueError):
         return ToolError(
-            "Invalid tool input or response. Check the tool schema and supplied values."
+            "VALIDATION_ERROR: Invalid tool input or response. "
+            "Check the tool schema and supplied values."
         )
     return ToolError(
-        "The operation could not be completed. Check configuration and service availability; "
+        "UPSTREAM_ERROR: The operation could not be completed. "
+        "Check configuration and service availability; "
         "check whether any write completed before retrying."
     )
 
@@ -108,9 +167,9 @@ class SafeMCPServer(MCPServer):
                 tool.fn_metadata = TextPreservingMetadata(**tool.fn_metadata.model_dump())
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
-        validate_path_arguments(name, arguments)
-        validate_url_arguments(arguments)
         try:
+            validate_path_arguments(name, arguments)
+            validate_url_arguments(arguments)
             return await super().call_tool(name, arguments, context)
         except UnexpectedToolError as exc:
             raise safe_error(exc.__cause__ or exc) from None
