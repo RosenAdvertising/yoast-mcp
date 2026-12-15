@@ -62,7 +62,9 @@ The server registers 4 prompts for law-firm marketing work. Each one follows the
 | `practice_area_page_audit` | url: required page URL; target_keyphrase: optional; office_city: optional | Audits one practice-area or attorney page: title, description, canonical, indexing, social metadata and schema. |
 | `recent_content_quality_check` | number_of_posts: optional, default 20, maximum 100 | Puts SEO, readability and inclusive-language scores for the latest posts in one table, weakest first. |
 | `schema_entity_check` | post_type: optional, default posts | Checks that structured data describes the firm and its attorneys consistently. |
-| `indexing_directive_sweep` | urls: required, one URL per line, first 25 checked | After a redesign or migration, checks robots directives and canonical targets for the pages you list. |
+| `indexing_directive_sweep` | urls: required, one URL per line, up to 25 per run | After a redesign or migration, checks robots directives and canonical targets for the pages you list. A page whose status is not 200 is reported as missing or not checked. |
+
+A rendered prompt never exceeds 4,000 characters, and a URL is always shown whole. `indexing_directive_sweep` leaves out URLs that do not fit and states how many; `practice_area_page_audit` refuses a URL that is too long with `VALIDATION_ERROR`. The page audit attaches blog-post data only when the post's link equals the audited URL, and the content check joins score rows by post ID or URL rather than by title alone.
 
 The prompts flag guarantees and the words "best", "expert" and "specialist" for attorney review. They do not decide whether copy meets a bar's advertising rules; that call belongs to the firm's attorneys.
 
@@ -217,7 +219,7 @@ Point the MCP client at `http://127.0.0.1:8080/mcp`.
 Every read is bounded, and `yoast://capabilities` publishes the same defaults and maximums the tools enforce.
 
 - `get_post_seo_by_slug` returns up to `limit` posts (default 10, maximum 100) starting at `page` (default 1). Raise `page` by 1 until a call returns fewer records than `limit`.
-- `list_yoast_abilities` returns up to `limit` abilities (default 50, maximum 500) starting at `page` (default 1). WordPress serves at most 100 records per request, so keep `limit` at 100 or lower when you walk pages and stop at a short page.
+- `list_yoast_abilities` returns up to `limit` abilities (default 50, maximum 500) starting at `page` (default 1). WordPress serves at most 100 records per request, so a larger `limit` is read as consecutive 100-record requests within one call, with no repeated and no skipped records. `page` counts pages of `limit` records, or of 100 records when `limit` is above 100. To walk pages yourself, keep `limit` at 100 or lower, raise `page` by 1 and stop at a short page.
 - `get_post_type_schema` returns one Schema Aggregator page per call. Yoast controls the page size, which can vary by post type. The response is parsed JSON when possible, otherwise raw text with its content type.
 - The three score tools make one capped read of the most recently modified posts (default 10, maximum 100). There is no next page, and pages are not covered, so the result is never a whole-site audit.
 - Yoast's classic REST feature and Schema Aggregator must be enabled for their tools. Schema Aggregator may be disabled in site settings.
@@ -241,7 +243,9 @@ A failed tool call returns an MCP error result (`isError`) with a fixed message:
 
 HTTP 429 and 5xx responses are retried up to `YOAST_MAX_RETRIES` times (default 3). The delay starts at `YOAST_RETRY_BACKOFF_SECONDS` and doubles on each retry. A `Retry-After` header, in seconds or as an HTTP date, sets the delay instead. Connection failures and timeouts are not retried.
 
-A lookup by `get_url_seo_metadata` for a URL that WordPress reports as missing is not an error: the tool returns Yoast's metadata with its `status` field set to 404.
+A lookup by `get_url_seo_metadata` for a URL that WordPress reports as missing is not an error: the tool returns Yoast's metadata with its `status` field set to 404. That holds for HTTP 404 only. Every other failed response, such as HTTP 503, returns a coded error (`UPSTREAM_ERROR`, `RATE_LIMITED` and so on) even when its body looks like metadata, so an unavailable site is never reported as page metadata.
+
+A tool name the server does not register returns `VALIDATION_ERROR` with a fixed message. The requested name is not repeated in the result or written to the log.
 
 The server exits with status 1 and a message that names the setting when `YOAST_MCP_TRANSPORT` is unsupported, `PORT` is not an integer, or `YOAST_MCP_HOST` is not a loopback address and `YOAST_MCP_ALLOWED_HOSTS` is unset.
 

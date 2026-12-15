@@ -6,7 +6,7 @@ from typing import Any
 from urllib.parse import quote
 from uuid import UUID
 
-from mcp.server.mcpserver.exceptions import ToolError
+from yoast_mcp.errors import SafeToolError
 
 _PLAIN_ID = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -22,7 +22,8 @@ def path_id(value: str | int | float | UUID, parameter: str) -> str:
         or not isinstance(value, str | int | UUID)
         or not _PLAIN_ID.fullmatch(str(value))
     ):
-        raise ToolError(
+        # ``parameter`` is always one of this package's own parameter names.
+        raise SafeToolError(
             f"{parameter} must be a non-empty plain identifier using only ASCII letters, "
             "digits, underscores, or hyphens. Supply the record ID, not a URL or encoded path."
         )

@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
-from mcp.server.mcpserver.exceptions import ToolError
+from yoast_mcp.errors import SafeToolError
 
 
 def public_https(value: str) -> None:
@@ -59,7 +59,7 @@ def public_https(value: str) -> None:
             ):
                 raise ValueError from None
     except (ValueError, UnicodeError):
-        raise ToolError(
+        raise SafeToolError(
             "URL must be public HTTPS without userinfo or fragment; "
             "local, non-global and encoded numeric hosts are not allowed."
         ) from None
@@ -77,11 +77,11 @@ def site_https(value: str, site_url: str | None = None) -> None:
         if not expected or parsed.scheme != "https":
             raise ValueError
     except (ValueError, UnicodeError):
-        raise ToolError(
+        raise SafeToolError(
             "Set WORDPRESS_SITE_URL to the HTTPS site whose metadata is queried."
         ) from None
     if actual != expected:
-        raise ToolError("Page URL host must equal the configured WORDPRESS_SITE_URL host.")
+        raise SafeToolError("Page URL host must equal the configured WORDPRESS_SITE_URL host.")
 
 
 # Exact names after case/punctuation normalization, never substring matching.
@@ -122,7 +122,7 @@ def validate_url_arguments(
     """Inspect structures; decode strings only in declared JSON payload fields."""
     if isinstance(value, Mapping):
         if url_value:
-            raise ToolError("URL fields must contain public HTTPS strings.")
+            raise SafeToolError("URL fields must contain public HTTPS strings.")
         for key, item in value.items():
             normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
             if normalized in JSON_PAYLOAD_FIELDS and isinstance(item, str):
@@ -136,5 +136,5 @@ def validate_url_arguments(
             validate_url_arguments(item, url_value=url_value, site_url=site_url)
     elif url_value and value is not None:
         if not isinstance(value, str):
-            raise ToolError("URL fields must contain public HTTPS strings.")
+            raise SafeToolError("URL fields must contain public HTTPS strings.")
         site_https(value, site_url)

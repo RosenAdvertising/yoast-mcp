@@ -25,6 +25,8 @@ FIRST_PAGE = 1
 PROMPT_RECENT_POSTS_DEFAULT = 20
 PROMPT_SCHEMA_PAGES_MAX = 10
 PROMPT_SWEEP_URLS_MAX = 25
+# A rendered prompt never exceeds this many characters, whatever the caller supplies.
+PROMPT_MAX_CHARS = 4000
 
 # Page-number paging: the caller raises ``page`` until a short or empty page.
 PAGE_NUMBER_PAGING = "PG-A"

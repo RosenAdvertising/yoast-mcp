@@ -8,9 +8,11 @@ import httpx
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
+from mcp.types import CallToolResult, TextContent
 
 from yoast_mcp.client import YoastAPIError, YoastClient
 from yoast_mcp.config import ConfigurationError, Settings
+from yoast_mcp.errors import SafeToolError
 from yoast_mcp.paths import validate_path_arguments
 from yoast_mcp.urls import validate_url_arguments
 
@@ -66,10 +68,26 @@ _TIMEOUT = (
     "TIMEOUT: Request timed out. Check that the site responds, then retry once; "
     "YOAST_HTTP_TIMEOUT_SECONDS sets the wait."
 )
+# Every tool on this server is a read, so a failed call leaves nothing half done on the
+# site and the recovery advice never asks the caller to look for a completed change.
 _CONNECTION = (
-    "UPSTREAM_ERROR: Connection failed; the operation outcome may be unknown. "
-    "Check connectivity and whether any write completed before retrying."
+    "UPSTREAM_ERROR: Connection failed before a response arrived. "
+    "Check that the site is reachable, then retry once; reads are safe to repeat."
 )
+_UNKNOWN_TOOL = (
+    "VALIDATION_ERROR: Unknown tool name. Check the tool list and call a registered tool."
+)
+_REJECTED_CALL = (
+    "VALIDATION_ERROR: The tool call was rejected. "
+    "Check the tool name and arguments against the tool list."
+)
+_FALLBACK = (
+    "UPSTREAM_ERROR: The operation could not be completed. "
+    "Check configuration and service availability, then retry once; "
+    "reads are safe to repeat."
+)
+# The SDK's own wording for a name outside the registry. Used to classify, never returned.
+_SDK_UNKNOWN_TOOL_PREFIX = "Unknown tool"
 
 
 def _api_error_message(exc: YoastAPIError) -> str:
@@ -93,13 +111,11 @@ def _api_error_message(exc: YoastAPIError) -> str:
     if status == 404:
         return "NOT_FOUND: Resource not found. Check the record ID and account access."
     if status == 429:
-        return (
-            "RATE_LIMITED: Rate limit reached. Wait before retrying; check any write result first."
-        )
+        return "RATE_LIMITED: Rate limit reached. Wait before retrying; reads are safe to repeat."
     if isinstance(status, int) and 500 <= status <= 599:
         return (
             "UPSTREAM_ERROR: Service unavailable. "
-            "Check whether any write completed before retrying."
+            "Check that the site is up, then retry once; reads are safe to repeat."
         )
     if isinstance(status, int) and 400 <= status <= 499:
         return "VALIDATION_ERROR: Request rejected. Check inputs and API configuration."
@@ -116,29 +132,34 @@ def _coded(message: str) -> str:
     return f"VALIDATION_ERROR: {message}"
 
 
-def safe_error(exc: Exception) -> ToolError:
-    """Map error types/status codes; never interpolate exception or vendor text."""
+def safe_error(exc: Exception) -> SafeToolError:
+    """Map error types/status codes; never interpolate exception, vendor or SDK text."""
     if isinstance(exc, ConfigurationError):
         # Missing or invalid settings stop the server from authenticating at all.
-        return ToolError(f"AUTH_FAILED: {CONFIGURATION_HELP}")
+        return SafeToolError(f"AUTH_FAILED: {CONFIGURATION_HELP}")
     if isinstance(exc, YoastAPIError):
-        return ToolError(_api_error_message(exc))
+        return SafeToolError(_api_error_message(exc))
     if isinstance(exc, httpx.TimeoutException):
-        return ToolError(_TIMEOUT)
+        return SafeToolError(_TIMEOUT)
     if isinstance(exc, httpx.RequestError):
-        return ToolError(_CONNECTION)
-    if type(exc) is ToolError:
-        return ToolError(_coded(str(exc)))
+        return SafeToolError(_CONNECTION)
+    if isinstance(exc, SafeToolError):
+        # Wording from this package: keep it and make sure it leads with a code.
+        return SafeToolError(_coded(str(exc)))
+    if isinstance(exc, UnexpectedToolError):
+        return SafeToolError(_FALLBACK)
+    if isinstance(exc, ToolError):
+        # Any other ToolError text comes from the SDK or from code that has not been
+        # vetted, and may repeat the caller's tool name or input. Only its kind is used.
+        if str(exc).startswith(_SDK_UNKNOWN_TOOL_PREFIX):
+            return SafeToolError(_UNKNOWN_TOOL)
+        return SafeToolError(_REJECTED_CALL)
     if isinstance(exc, ValueError):
-        return ToolError(
+        return SafeToolError(
             "VALIDATION_ERROR: Invalid tool input or response. "
             "Check the tool schema and supplied values."
         )
-    return ToolError(
-        "UPSTREAM_ERROR: The operation could not be completed. "
-        "Check configuration and service availability; "
-        "check whether any write completed before retrying."
-    )
+    return SafeToolError(_FALLBACK)
 
 
 class TextPreservingMetadata(FuncMetadata):
@@ -166,8 +187,23 @@ class SafeMCPServer(MCPServer):
             if not isinstance(tool.fn_metadata, TextPreservingMetadata):
                 tool.fn_metadata = TextPreservingMetadata(**tool.fn_metadata.model_dump())
 
-    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None, context: Any = None
+    ) -> Any:
+        """Run one tool behind the error boundary.
+
+        A name outside the registry comes back as an error result instead of a raised
+        ``ToolError``. The SDK logs the requested name of every raised failure, and an
+        unregistered name is the peer's own text.
+        """
         try:
+            if self._tool_manager.get_tool(name) is None:
+                return CallToolResult(
+                    content=[TextContent(type="text", text=_UNKNOWN_TOOL)], is_error=True
+                )
+            # An omitted arguments object means "no arguments": the checks below and the
+            # schema's required fields then apply, before any request is sent.
+            arguments = {} if arguments is None else arguments
             validate_path_arguments(name, arguments)
             validate_url_arguments(arguments)
             return await super().call_tool(name, arguments, context)

@@ -7,7 +7,6 @@ import os
 import re
 from typing import Annotated, Any
 
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -16,6 +15,7 @@ from starlette.applications import Starlette
 from yoast_mcp import __version__
 from yoast_mcp.client import JsonValue, YoastAPIError, YoastClient
 from yoast_mcp.config import ConfigurationError, Settings
+from yoast_mcp.errors import SafeToolError
 from yoast_mcp.guidance import register as register_guidance
 from yoast_mcp.limits import (
     ABILITIES_LIMIT_DEFAULT,
@@ -54,7 +54,8 @@ review; never state that copy complies with or breaks a bar rule.
 
 Workflow order:
 1. Any public URL on the configured site, including practice-area and attorney pages: \
-get_url_seo_metadata(url=<absolute https URL>).
+get_url_seo_metadata(url=<absolute https URL>). A returned status of 404 means the page is \
+missing; only status 200 describes a live page.
 2. Blog posts only: get_post_seo_by_id(id=<post ID>) or \
 get_post_seo_by_slug(slug=<slug>, limit={SLUG_LIMIT_DEFAULT}, page={FIRST_PAGE}).
 3. Recent post quality: get_recent_seo_scores(number_of_posts={RECENT_POSTS_DEFAULT}), \
@@ -71,8 +72,9 @@ Paging limits:
 - get_post_seo_by_slug: limit default {SLUG_LIMIT_DEFAULT}, maximum {SLUG_LIMIT_MAX}; page \
 starts at {FIRST_PAGE}.
 - list_yoast_abilities: limit default {ABILITIES_LIMIT_DEFAULT}, maximum \
-{ABILITIES_LIMIT_MAX}; page starts at {FIRST_PAGE}. Keep limit at {WORDPRESS_PAGE_SIZE_MAX} or \
-lower when you walk pages.
+{ABILITIES_LIMIT_MAX}; page starts at {FIRST_PAGE}. One call returns up to limit records with \
+no repeats. To walk pages, keep limit at {WORDPRESS_PAGE_SIZE_MAX} or lower; with a higher \
+limit, page counts pages of {WORDPRESS_PAGE_SIZE_MAX} records.
 - get_post_type_schema: one page per call and Yoast sets the page size. Raise page until a \
 page comes back empty.
 - Score tools: number_of_posts default {RECENT_POSTS_DEFAULT}, maximum {RECENT_POSTS_MAX}, one \
@@ -119,7 +121,7 @@ async def get_url_seo_metadata(
     payload = await _get_json(
         "yoast/v1/get_head",
         params={"url": url},
-        accept_yoast_metadata_error=True,
+        accept_yoast_metadata_404=True,
     )
     return {"metadata": payload}
 
@@ -305,14 +307,14 @@ async def _get_json(
     path: str,
     *,
     params: dict[str, Any] | None = None,
-    accept_yoast_metadata_error: bool = False,
+    accept_yoast_metadata_404: bool = False,
 ) -> JsonValue:
     try:
         async with YoastClient(Settings.from_env()) as client:
             return await client.get_json(
                 path,
                 params=params,
-                accept_yoast_metadata_error=accept_yoast_metadata_error,
+                accept_yoast_metadata_404=accept_yoast_metadata_404,
             )
     except (ConfigurationError, YoastAPIError) as exc:
         raise safe_error(exc) from None
@@ -321,7 +323,7 @@ async def _get_json(
 async def _get_list(path: str, *, params: dict[str, Any]) -> list[Any]:
     payload = await _get_json(path, params=params)
     if not isinstance(payload, list):
-        raise ToolError(
+        raise SafeToolError(
             "UPSTREAM_ERROR: The WordPress endpoint returned JSON that was not an array. "
             "Check that the Yoast ability behind this tool is enabled and up to date."
         )
@@ -360,7 +362,7 @@ async def _paginate(
 
 def _validate_post_type(post_type: str) -> None:
     if not _POST_TYPE_PATTERN.fullmatch(post_type):
-        raise ToolError(
+        raise SafeToolError(
             "post_type must use the registered WordPress name and contain only "
             "lowercase letters, numbers, underscores, or hyphens."
         )
