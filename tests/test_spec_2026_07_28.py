@@ -30,6 +30,18 @@ EXPECTED_TOOLS = [
     "get_custom_post_archive_seo",
     "list_yoast_abilities",
 ]
+EXPECTED_PROMPTS = [
+    "practice_area_page_audit",
+    "recent_content_quality_check",
+    "schema_entity_check",
+    "indexing_directive_sweep",
+]
+EXPECTED_RESOURCES = [
+    "yoast://capabilities",
+    "yoast://guide/workflows",
+    "yoast://reference/law-firm-page-checklist",
+    "yoast://reference/safety",
+]
 
 
 def _modern_request(
@@ -160,8 +172,8 @@ def test_cacheable_results_are_complete_private_and_deterministic() -> None:
     second_names = [tool["name"] for tool in second_tools["tools"]]
     assert first_names == second_names == EXPECTED_TOOLS
     assert all(tool["inputSchema"]["type"] == "object" for tool in first_tools["tools"])
-    assert prompts["prompts"] == []
-    assert resources["resources"] == []
+    assert [prompt["name"] for prompt in prompts["prompts"]] == EXPECTED_PROMPTS
+    assert sorted(resource["uri"] for resource in resources["resources"]) == EXPECTED_RESOURCES
     assert templates["resourceTemplates"] == []
 
 

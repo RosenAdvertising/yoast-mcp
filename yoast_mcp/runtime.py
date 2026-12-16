@@ -8,9 +8,11 @@ import httpx
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
+from mcp.types import CallToolResult, TextContent
 
 from yoast_mcp.client import YoastAPIError, YoastClient
 from yoast_mcp.config import ConfigurationError, Settings
+from yoast_mcp.errors import SafeToolError
 from yoast_mcp.paths import validate_path_arguments
 from yoast_mcp.urls import validate_url_arguments
 
@@ -46,40 +48,118 @@ class LazyClient:
             self._client = None
 
 
-def safe_error(exc: Exception) -> ToolError:
-    """Map error types/status codes; never interpolate exception or vendor text."""
-    if isinstance(exc, ConfigurationError):
-        return ToolError(CONFIGURATION_HELP)
-    if isinstance(exc, YoastAPIError):
-        status = exc.status_code
-        if status == 401:
-            message = "Authentication failed. Check credentials with yoast-mcp-setup."
-        elif status == 403:
-            message = "Access denied. Check account permissions and API scopes for this operation."
-        elif status == 404:
-            message = "Resource not found. Check the record ID and account access."
-        elif status == 429:
-            message = "Rate limit reached. Wait before retrying; check any write result first."
-        elif isinstance(status, int) and 500 <= status <= 599:
-            message = "Service unavailable. Check whether any write completed before retrying."
-        else:
-            message = "Request rejected or response invalid. Check inputs and API configuration."
-        return ToolError(message)
-    if isinstance(exc, httpx.RequestError):
-        return ToolError(
-            "Connection failed; the operation outcome may be unknown. "
-            "Check connectivity and whether any write completed before retrying."
+# WordPress answers an unregistered REST route with HTTP 404 and this code, for
+# example when the Yoast Schema Aggregator or the Abilities API is switched off.
+_MISSING_ROUTE_CODE = "rest_no_route"
+_UNSUPPORTED_STATUSES = frozenset({405, 501})
+
+ERROR_CODES = (
+    "AUTH_FAILED",
+    "PERMISSION_DENIED",
+    "NOT_FOUND",
+    "VALIDATION_ERROR",
+    "RATE_LIMITED",
+    "UPSTREAM_ERROR",
+    "TIMEOUT",
+    "UNSUPPORTED",
+)
+
+_TIMEOUT = (
+    "TIMEOUT: Request timed out. Check that the site responds, then retry once; "
+    "YOAST_HTTP_TIMEOUT_SECONDS sets the wait."
+)
+# Every tool on this server is a read, so a failed call leaves nothing half done on the
+# site and the recovery advice never asks the caller to look for a completed change.
+_CONNECTION = (
+    "UPSTREAM_ERROR: Connection failed before a response arrived. "
+    "Check that the site is reachable, then retry once; reads are safe to repeat."
+)
+_UNKNOWN_TOOL = (
+    "VALIDATION_ERROR: Unknown tool name. Check the tool list and call a registered tool."
+)
+_REJECTED_CALL = (
+    "VALIDATION_ERROR: The tool call was rejected. "
+    "Check the tool name and arguments against the tool list."
+)
+_FALLBACK = (
+    "UPSTREAM_ERROR: The operation could not be completed. "
+    "Check configuration and service availability, then retry once; "
+    "reads are safe to repeat."
+)
+# The SDK's own wording for a name outside the registry. Used to classify, never returned.
+_SDK_UNKNOWN_TOOL_PREFIX = "Unknown tool"
+
+
+def _api_error_message(exc: YoastAPIError) -> str:
+    status = exc.status_code
+    if isinstance(exc.__cause__, httpx.TimeoutException):
+        return _TIMEOUT
+    if isinstance(exc.__cause__, httpx.RequestError):
+        return _CONNECTION
+    if status == 401:
+        return "AUTH_FAILED: Authentication failed. Check credentials with yoast-mcp-setup."
+    if status == 403:
+        return (
+            "PERMISSION_DENIED: Access denied. "
+            "Check account permissions and API scopes for this operation."
         )
-    if type(exc) is ToolError:
-        return exc
-    if isinstance(exc, ValueError):
-        return ToolError(
-            "Invalid tool input or response. Check the tool schema and supplied values."
+    if status in _UNSUPPORTED_STATUSES or (status == 404 and exc.code == _MISSING_ROUTE_CODE):
+        return (
+            "UNSUPPORTED: This site does not offer the endpoint behind this tool. "
+            "Check that the Yoast feature is enabled and WordPress is recent enough."
         )
-    return ToolError(
-        "The operation could not be completed. Check configuration and service availability; "
-        "check whether any write completed before retrying."
+    if status == 404:
+        return "NOT_FOUND: Resource not found. Check the record ID and account access."
+    if status == 429:
+        return "RATE_LIMITED: Rate limit reached. Wait before retrying; reads are safe to repeat."
+    if isinstance(status, int) and 500 <= status <= 599:
+        return (
+            "UPSTREAM_ERROR: Service unavailable. "
+            "Check that the site is up, then retry once; reads are safe to repeat."
+        )
+    if isinstance(status, int) and 400 <= status <= 499:
+        return "VALIDATION_ERROR: Request rejected. Check inputs and API configuration."
+    return (
+        "UPSTREAM_ERROR: Response invalid or unexpected. "
+        "Check the WordPress and Yoast configuration of the site."
     )
+
+
+def _coded(message: str) -> str:
+    """Give a deliberate validation message the same leading code as mapped failures."""
+    if message.split(": ", 1)[0] in ERROR_CODES:
+        return message
+    return f"VALIDATION_ERROR: {message}"
+
+
+def safe_error(exc: Exception) -> SafeToolError:
+    """Map error types/status codes; never interpolate exception, vendor or SDK text."""
+    if isinstance(exc, ConfigurationError):
+        # Missing or invalid settings stop the server from authenticating at all.
+        return SafeToolError(f"AUTH_FAILED: {CONFIGURATION_HELP}")
+    if isinstance(exc, YoastAPIError):
+        return SafeToolError(_api_error_message(exc))
+    if isinstance(exc, httpx.TimeoutException):
+        return SafeToolError(_TIMEOUT)
+    if isinstance(exc, httpx.RequestError):
+        return SafeToolError(_CONNECTION)
+    if isinstance(exc, SafeToolError):
+        # Wording from this package: keep it and make sure it leads with a code.
+        return SafeToolError(_coded(str(exc)))
+    if isinstance(exc, UnexpectedToolError):
+        return SafeToolError(_FALLBACK)
+    if isinstance(exc, ToolError):
+        # Any other ToolError text comes from the SDK or from code that has not been
+        # vetted, and may repeat the caller's tool name or input. Only its kind is used.
+        if str(exc).startswith(_SDK_UNKNOWN_TOOL_PREFIX):
+            return SafeToolError(_UNKNOWN_TOOL)
+        return SafeToolError(_REJECTED_CALL)
+    if isinstance(exc, ValueError):
+        return SafeToolError(
+            "VALIDATION_ERROR: Invalid tool input or response. "
+            "Check the tool schema and supplied values."
+        )
+    return SafeToolError(_FALLBACK)
 
 
 class TextPreservingMetadata(FuncMetadata):
@@ -107,10 +187,25 @@ class SafeMCPServer(MCPServer):
             if not isinstance(tool.fn_metadata, TextPreservingMetadata):
                 tool.fn_metadata = TextPreservingMetadata(**tool.fn_metadata.model_dump())
 
-    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
-        validate_path_arguments(name, arguments)
-        validate_url_arguments(arguments)
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None, context: Any = None
+    ) -> Any:
+        """Run one tool behind the error boundary.
+
+        A name outside the registry comes back as an error result instead of a raised
+        ``ToolError``. The SDK logs the requested name of every raised failure, and an
+        unregistered name is the peer's own text.
+        """
         try:
+            if self._tool_manager.get_tool(name) is None:
+                return CallToolResult(
+                    content=[TextContent(type="text", text=_UNKNOWN_TOOL)], is_error=True
+                )
+            # An omitted arguments object means "no arguments": the checks below and the
+            # schema's required fields then apply, before any request is sent.
+            arguments = {} if arguments is None else arguments
+            validate_path_arguments(name, arguments)
+            validate_url_arguments(arguments)
             return await super().call_tool(name, arguments, context)
         except UnexpectedToolError as exc:
             raise safe_error(exc.__cause__ or exc) from None

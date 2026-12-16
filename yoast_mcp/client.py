@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -12,7 +13,12 @@ from typing import Any
 import httpx
 
 from yoast_mcp.config import Settings
+from yoast_mcp.limits import WORDPRESS_PAGE_SIZE_MAX
 from yoast_mcp.urls import validate_url_arguments
+
+# httpx logs every request URL at INFO. Lookups carry page URLs in the query
+# string, so keep them out of the server's stderr log.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 JsonValue = dict[str, Any] | list[Any] | str | int | float | bool | None
 Sleeper = Callable[[float], Awaitable[None]]
@@ -93,9 +99,14 @@ class YoastClient:
         path: str,
         *,
         params: Mapping[str, Any] | None = None,
-        accept_yoast_metadata_error: bool = False,
+        accept_yoast_metadata_404: bool = False,
     ) -> httpx.Response:
-        """Send one request, retrying only throttling and temporary server failures."""
+        """Send one request, retrying only throttling and temporary server failures.
+
+        ``accept_yoast_metadata_404`` returns Yoast's metadata body for a page the site
+        reports as missing. It covers HTTP 404 and nothing else: every other failed
+        status raises, whatever its body looks like.
+        """
         attempts = self.settings.max_retries + 1
         response: httpx.Response | None = None
 
@@ -115,7 +126,7 @@ class YoastClient:
                 continue
 
             if response.is_error:
-                if accept_yoast_metadata_error and self._is_yoast_metadata(response):
+                if accept_yoast_metadata_404 and self._is_yoast_metadata_404(response):
                     return response
                 raise self._error_from_response(response)
             return response
@@ -129,14 +140,14 @@ class YoastClient:
         path: str,
         *,
         params: Mapping[str, Any] | None = None,
-        accept_yoast_metadata_error: bool = False,
+        accept_yoast_metadata_404: bool = False,
     ) -> JsonValue:
         """Fetch a JSON response and reject undocumented non-JSON bodies."""
         response = await self.request(
             "GET",
             path,
             params=params,
-            accept_yoast_metadata_error=accept_yoast_metadata_error,
+            accept_yoast_metadata_404=accept_yoast_metadata_404,
         )
         try:
             return response.json()
@@ -177,7 +188,13 @@ class YoastClient:
         page: int = 1,
         params: Mapping[str, Any] | None = None,
     ) -> list[Any]:
-        """Collect a bounded number of records from a WordPress collection."""
+        """Collect a bounded number of records from a WordPress collection.
+
+        The page size stays the same for every request of one traversal. WordPress
+        turns ``page`` into an offset of ``(page - 1) * per_page``, so a smaller last
+        page would re-read earlier records and skip later ones. The last batch is
+        trimmed here instead.
+        """
         if limit < 1:
             raise ValueError("limit must be at least 1")
         if page < 1:
@@ -186,9 +203,9 @@ class YoastClient:
         collected: list[Any] = []
         current_page = page
         base_params = dict(params or {})
+        per_page = min(limit, WORDPRESS_PAGE_SIZE_MAX)
 
         while len(collected) < limit:
-            per_page = min(100, limit - len(collected))
             request_params = {**base_params, "page": current_page, "per_page": per_page}
             response = await self.request("GET", path, params=request_params)
             try:
@@ -234,7 +251,10 @@ class YoastClient:
         return self.settings.retry_backoff_seconds * (2**attempt)
 
     @staticmethod
-    def _is_yoast_metadata(response: httpx.Response) -> bool:
+    def _is_yoast_metadata_404(response: httpx.Response) -> bool:
+        """True only for HTTP 404 carrying Yoast's own metadata body for a missing page."""
+        if response.status_code != 404:
+            return False
         try:
             payload = response.json()
         except json.JSONDecodeError:
@@ -243,7 +263,7 @@ class YoastClient:
             isinstance(payload, dict)
             and "html" in payload
             and "json" in payload
-            and isinstance(payload.get("status"), int)
+            and payload.get("status") == 404
         )
 
     @staticmethod

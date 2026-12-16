@@ -49,10 +49,19 @@ async def test_vendor_error_is_actionable_and_private(monkeypatch, caplog, statu
     assert SENTINEL not in text + caplog.text
     assert "Error executing tool" not in text
     assert any(word in text.lower() for word in ("check", "wait"))
+    # A read-only server has no half-finished change to look for after a failure.
+    assert "write" not in text.lower()
     if status == 403:
         assert "permissions" in text
-    if status == 503:
-        assert "write completed" in text
+    if status == 429:
+        assert text == (
+            "RATE_LIMITED: Rate limit reached. Wait before retrying; reads are safe to repeat."
+        )
+    if status in (500, 503):
+        assert text == (
+            "UPSTREAM_ERROR: Service unavailable. "
+            "Check that the site is up, then retry once; reads are safe to repeat."
+        )
 
 
 @pytest.mark.asyncio
@@ -70,8 +79,21 @@ async def test_non_http_failure_does_not_leak(monkeypatch, caplog, error):
     async with Client(app) as client:
         result = await client.call_tool("get_recent_seo_scores", {})
     assert result.is_error
-    assert SENTINEL not in result.content[0].text + caplog.text
-    assert "check" in result.content[0].text.lower()
+    text = result.content[0].text
+    assert SENTINEL not in text + caplog.text
+    assert "check" in text.lower()
+    assert "write" not in text.lower()
+    if isinstance(error, httpx.ConnectError):
+        assert text == (
+            "UPSTREAM_ERROR: Connection failed before a response arrived. "
+            "Check that the site is reachable, then retry once; reads are safe to repeat."
+        )
+    if isinstance(error, RuntimeError):
+        assert text == (
+            "UPSTREAM_ERROR: The operation could not be completed. "
+            "Check configuration and service availability, then retry once; "
+            "reads are safe to repeat."
+        )
 
 
 def clear_configuration(monkeypatch):
