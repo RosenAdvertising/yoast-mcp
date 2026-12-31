@@ -305,5 +305,5 @@ MIT. See [LICENSE](LICENSE).
 
 ---
 
-Built and maintained by [Rosen Advertising](https://rosenadvertising.com), marketing for law firms.
-Prefer not to run it yourself? [DataLink](https://rosenadvertising.com/datalink/) hosts it for you.
+Built and maintained by [Rosen Advertising](https://rosenadvertising.com/).<br>
+Ask about hosting with [DataLink](https://rosenadvertising.com/datalink/?utm_source=github&utm_medium=readme-footer&utm_campaign=yoast-mcp).
